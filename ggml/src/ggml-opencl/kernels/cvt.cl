@@ -263,7 +263,7 @@ kernel void kernel_convert_block_q4_0_noshuffle(
         q[i + 0      ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
         q[i + QK4_0/4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
 
-#ifdef ADRENO_GPU
+#if defined(ADRENO_GPU) && !defined(GGML_CL_NO_PRINTF_WA)
         // Workaround for adreno - must have the following printf statement for
         // the kernel to work properly. Otherwise it produces incorrect result.
         // convert_uchar above also seems necessary.
@@ -453,7 +453,7 @@ kernel void kernel_convert_block_q4_1_noshuffle(
         q[i + 0      ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
         q[i + QK4_1/4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
 
-#ifdef ADRENO_GPU
+#if defined(ADRENO_GPU) && !defined(GGML_CL_NO_PRINTF_WA)
         if (get_global_id(0) == 65536*4096) {
             printf("%04x - %02x\n", *(global ushort*)d, ((x0 & 0xF0) >> 4) | (x1 & 0xF0));
         }
@@ -651,7 +651,7 @@ kernel void kernel_convert_block_q5_0_noshuffle(
         q[i + 0      ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
         q[i + QK5_0/4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
 
-#ifdef ADRENO_GPU
+#if defined(ADRENO_GPU) && !defined(GGML_CL_NO_PRINTF_WA)
         if (get_global_id(0) == 65536*4096) {
             printf("%04x - %02x\n", *(global ushort*)d, ((x0 & 0xF0) >> 4) | (x1 & 0xF0));
         }
@@ -860,7 +860,7 @@ kernel void kernel_convert_block_q5_1_noshuffle(
         q[i + 0      ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
         q[i + QK5_1/4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
 
-#ifdef ADRENO_GPU
+#if defined(ADRENO_GPU) && !defined(GGML_CL_NO_PRINTF_WA)
         if (get_global_id(0) == 65536*4096) {
             printf("%04x - %02x\n", *(global ushort*)d, ((x0 & 0xF0) >> 4) | (x1 & 0xF0));
         }
@@ -1211,15 +1211,13 @@ kernel void kernel_convert_block_q5_k_trans4_ns(
     dst_d [dst_blk_offset] = b->d;
     dst_dm[dst_blk_offset] = b->dm;
 
+    // Gather each bit plane as a uint: the E17 compiler (Adreno 850) packs it wrong when
+    // it is built from four uchars.
     for (int k = 0; k < 8; k++) {
-        uchar b0 = 0, b1 = 0, b2 = 0, b3 = 0;
-        for (int bit = 0; bit < 8; bit++) {
-            b0 |= (uchar)(((b->qh[bit]      >> k) & 1) << bit);
-            b1 |= (uchar)(((b->qh[8  + bit] >> k) & 1) << bit);
-            b2 |= (uchar)(((b->qh[16 + bit] >> k) & 1) << bit);
-            b3 |= (uchar)(((b->qh[24 + bit] >> k) & 1) << bit);
+        uint packed = 0;
+        for (int j = 0; j < 32; j++) {
+            packed |= (((uint)b->qh[j] >> k) & 1u) << j;
         }
-        uint packed = (uint)b0 | ((uint)b1 << 8) | ((uint)b2 << 16) | ((uint)b3 << 24);
         dst_qh[i01 + (i00 * 8 + k) * ne01 + i02 * ne00_blk * 8 * ne01] = packed;
     }
 
@@ -1282,19 +1280,16 @@ kernel void kernel_restore_block_q5_k_trans4_ns(
     b->d  = src_d[src_blk_offset];
     b->dm = src_dm[src_blk_offset];
 
-    for (int j = 0; j < 32; j++) b->qh[j] = 0;
+    uint pk[8];
     for (int k = 0; k < 8; k++) {
-        uint packed = src_qh[i01 + (i00 * 8 + k) * ne01 + i02 * ne00_blk * 8 * ne01];
-        uchar b0 = (uchar)(packed & 0xFF);
-        uchar b1 = (uchar)((packed >> 8) & 0xFF);
-        uchar b2 = (uchar)((packed >> 16) & 0xFF);
-        uchar b3 = (uchar)((packed >> 24) & 0xFF);
-        for (int bit = 0; bit < 8; bit++) {
-            b->qh[bit]      |= (uchar)(((b0 >> bit) & 1) << k);
-            b->qh[8  + bit] |= (uchar)(((b1 >> bit) & 1) << k);
-            b->qh[16 + bit] |= (uchar)(((b2 >> bit) & 1) << k);
-            b->qh[24 + bit] |= (uchar)(((b3 >> bit) & 1) << k);
+        pk[k] = src_qh[i01 + (i00 * 8 + k) * ne01 + i02 * ne00_blk * 8 * ne01];
+    }
+    for (int j = 0; j < 32; j++) {
+        uint v = 0;
+        for (int k = 0; k < 8; k++) {
+            v |= ((pk[k] >> j) & 1u) << k;
         }
+        b->qh[j] = (uchar)v;
     }
 
     __global uchar * s_src = src_s + (i02 * ne01 + i01) * ne00_blk * K_SCALE_SIZE + i00 * K_SCALE_SIZE;
@@ -3281,5 +3276,100 @@ kernel void kernel_restore_block_iq3_xxs(
         uint sas = src_sas[8*i + j];
         q[0] = (ushort)sas;
         q[1] = (ushort)(sas >> 16);
+    }
+}
+
+struct block_iq4_xs {
+    half d;
+    ushort scales_h;
+    uchar scales_l[QK_K/64];
+    uchar qs[QK_K/2];
+};
+
+kernel void kernel_convert_block_iq4_xs(
+    global struct block_iq4_xs * src0,
+    global uchar * dst_qs,
+    global uchar * dst_sl,
+    global ushort * dst_sh,
+    global half * dst_d,
+    ulong n_blocks
+) {
+    const ulong i = get_global_id(0);
+    if (i >= n_blocks) { return; }
+    dst_d[i] = src0[i].d;
+    dst_sh[i] = src0[i].scales_h;
+    for (int j = 0; j < 128; ++j) {
+        dst_qs[128*i + j] = src0[i].qs[j];
+    }
+    for (int j = 0; j < 4; ++j) {
+        dst_sl[4*i + j] = src0[i].scales_l[j];
+    }
+}
+
+kernel void kernel_restore_block_iq4_xs(
+    global uchar * src_qs,
+    global uchar * src_sl,
+    global ushort * src_sh,
+    global half * src_d,
+    global struct block_iq4_xs * dst,
+    ulong n_blocks
+) {
+    const ulong i = get_global_id(0);
+    if (i >= n_blocks) { return; }
+    dst[i].d = src_d[i];
+    dst[i].scales_h = src_sh[i];
+    for (int j = 0; j < 128; ++j) {
+        dst[i].qs[j] = src_qs[128*i + j];
+    }
+    for (int j = 0; j < 4; ++j) {
+        dst[i].scales_l[j] = src_sl[4*i + j];
+    }
+}
+
+kernel void kernel_convert_block_iq4_xs_noshuffle(
+    global struct block_iq4_xs * src0,
+    global ushort * dst_qs,
+    global uint * dst_sl,
+    global ushort * dst_sh,
+    global half * dst_d,
+    ulong n_blocks
+) {
+    const ulong i = get_global_id(0);
+    if (i >= n_blocks) { return; }
+    dst_d[i] = src0[i].d;
+    dst_sh[i] = src0[i].scales_h;
+    dst_sl[i] = as_uint(vload4(0, src0[i].scales_l));
+    for (int sb = 0; sb < 8; ++sb) {
+        for (int u = 0; u < 8; ++u) {
+            ushort q = 0;
+            for (int j = 0; j < 4; ++j) {
+                uchar v = src0[i].qs[16*sb + 4*(u & 3) + j];
+                q |= (ushort)(((v >> (4*(u >> 2))) & 15) << (4*j));
+            }
+            dst_qs[64*i + 8*sb + u] = q;
+        }
+    }
+}
+
+kernel void kernel_restore_block_iq4_xs_noshuffle(
+    global ushort * src_qs,
+    global uint * src_sl,
+    global ushort * src_sh,
+    global half * src_d,
+    global struct block_iq4_xs * dst,
+    ulong n_blocks
+) {
+    const ulong i = get_global_id(0);
+    if (i >= n_blocks) { return; }
+    dst[i].d = src_d[i];
+    dst[i].scales_h = src_sh[i];
+    vstore4(as_uchar4(src_sl[i]), 0, dst[i].scales_l);
+    for (int sb = 0; sb < 8; ++sb) {
+        for (int j = 0; j < 16; ++j) {
+            const int shift = 4*(j & 3);
+            const ushort lo = src_qs[64*i + 8*sb + j/4];
+            const ushort hi = src_qs[64*i + 8*sb + j/4 + 4];
+            dst[i].qs[16*sb + j] = (uchar)(((lo >> shift) & 15) | (((hi >> shift) & 15) << 4));
+        }
     }
 }
